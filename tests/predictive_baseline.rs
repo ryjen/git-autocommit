@@ -119,8 +119,7 @@ fn nearest_neighbor_rejects_target_source_history_overlap_even_if_window_is_spoo
     let training = vec![records[0].clone()];
     let mut evaluation = records[0].clone();
     evaluation.sample_id = "spoofed-window".to_owned();
-    evaluation.provenance["window_commit_oids"] =
-        serde_json::json!(["held-out-c1", "held-out-c2"]);
+    evaluation.provenance["window_commit_oids"] = serde_json::json!(["held-out-c1", "held-out-c2"]);
 
     let error = evaluate_nearest_neighbor(&training, &[evaluation]).unwrap_err();
     assert!(
