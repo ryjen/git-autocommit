@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-pub const MAX_COMMIT_SUBJECT_CHARS: usize = 72;
+pub const MAX_COMMIT_SUBJECT_CHARS: usize = 50;
 pub const MAX_COMMIT_MESSAGE_BYTES: usize = 4_096;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -75,7 +75,7 @@ impl fmt::Display for CommitMessageError {
                 "message contains a control, bidirectional, or zero-width character"
             }
             Self::TrailingWhitespace => "message contains trailing whitespace",
-            Self::SubjectTooLong => "subject exceeds 72 characters",
+            Self::SubjectTooLong => "subject exceeds 50 characters",
             Self::MissingSubjectSeparator => {
                 "subject must match `type(scope): summary` or `type: summary`"
             }

@@ -123,7 +123,7 @@ fn request_json(request: &[u8]) -> Value {
 
 fn write_plan_response(stream: &mut TcpStream, plan: &str) {
     let body = format!(
-        r#"{{"choices":[{{"message":{{"content":{}}}}}]}}"#,
+        r#"{{"output":[{{"type":"message","content":[{{"type":"output_text","text":{}}}]}}]}}"#,
         serde_json::to_string(plan).expect("serialize plan")
     );
     let response = format!(
@@ -149,7 +149,7 @@ fn mock_plan_server(responses: Vec<&'static str>) -> (String, thread::JoinHandle
             let request = read_request(&mut stream);
             let request_text = String::from_utf8_lossy(&request);
             assert!(
-                request_text.starts_with("POST /v1/chat/completions HTTP/1.1"),
+                request_text.starts_with("POST /v1/responses HTTP/1.1"),
                 "unexpected request: {request_text}"
             );
             requests.push(request_json(&request));
@@ -184,7 +184,7 @@ fn dry_run(repo: &Path, base_url: &str) -> Command {
 }
 
 fn user_prompt(request: &Value) -> &str {
-    request["messages"][1]["content"]
+    request["input"]
         .as_str()
         .expect("user prompt should be text")
 }

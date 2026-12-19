@@ -121,13 +121,13 @@ fn model_request_ignores_environment_proxies() {
             .expect("configured endpoint should receive the request directly");
         let request = read_request(&mut stream);
         assert!(
-            String::from_utf8_lossy(&request).starts_with("POST /v1/chat/completions HTTP/1.1"),
+            String::from_utf8_lossy(&request).starts_with("POST /v1/responses HTTP/1.1"),
             "unexpected endpoint request: {}",
             String::from_utf8_lossy(&request)
         );
         let plan = r#"[{"message":"test: commit staged change","files":["staged.txt"]}]"#;
         let body = format!(
-            r#"{{"choices":[{{"message":{{"content":{}}}}}]}}"#,
+            r#"{{"output":[{{"type":"message","content":[{{"type":"output_text","text":{}}}]}}]}}"#,
             serde_json::to_string(plan).unwrap()
         );
         let response = format!(

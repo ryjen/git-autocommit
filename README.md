@@ -68,7 +68,7 @@ The returned plan must:
 
 - be valid JSON;
 - contain between one and `max_commits` entries;
-- use a strictly parsed Conventional Commit subject of at most 72 characters;
+- use a strictly parsed Conventional Commit subject of at most 50 characters;
 - keep the complete message within 4096 bytes and free of control, bidirectional, or zero-width formatting characters;
 - use only an optional prose body separated by one blank line, with no trailer-like metadata;
 - assign every staged path to exactly one commit.
@@ -138,7 +138,7 @@ Each explicit human `retry` starts another planning attempt and therefore sends 
 
 `--show-usage` reports model-request usage to standard error without changing the commit-plan output on standard output and without making any additional model requests. Usage is accumulated across the initial planning request, an automatic repair request when needed, and any explicit human retries.
 
-When the OpenAI-compatible endpoint includes `usage.prompt_tokens`, `usage.completion_tokens`, or `usage.total_tokens`, the reported fields are summed. Each field also shows how many successful responses supplied that field, so partial usage objects are not mistaken for complete totals. If the endpoint omits usage entirely, `git-autocommit` reports the request count and states that token counts were not provided; it does not estimate tokens from bytes.
+When the endpoint includes usage fields, the reported fields are summed. Chat Completions `prompt_tokens`/`completion_tokens` and Responses `input_tokens`/`output_tokens` are mapped to the same prompt/completion totals. Each field also shows how many successful responses supplied it. Missing fields are not estimated from bytes.
 
 ```text
 Model usage: 2 requests; 8412 prompt tokens (2/2); 206 completion tokens (2/2); 8618 total tokens (2/2)
@@ -150,7 +150,7 @@ Usage reporting is local and opt-in. It is not persisted or exported.
 
 HTTPS is required for every non-loopback model endpoint. Plaintext HTTP is accepted only for the exact hostname `localhost` or a literal loopback IP address such as `127.0.0.1` or `::1`; private-network addresses and alternate hostnames are rejected before a connection is attempted.
 
-`base_url` must contain only the endpoint origin and optional API path. Embedded credentials, query parameters, and fragments are rejected before connecting. The client appends `chat/completions` as URL path segments rather than through string concatenation.
+`base_url` must be the API root, without an endpoint suffix. `transport` defaults to `responses` and determines whether the client appends `responses` or `chat/completions`. Embedded credentials, query parameters, and fragments are rejected before connecting. Responses transport uses the Responses API `instructions`/`input` request format and reads text from its output items.
 
 Authenticated endpoints can use either `GIT_AUTOCOMMIT_BEARER_TOKEN` or `GIT_AUTOCOMMIT_BEARER_TOKEN_FILE`. The variables are mutually exclusive. The file form supports regular files and symlinked mounted secrets, accepts the token with no terminator, one LF, or one CRLF, and enforces a 16 KiB token limit; no other whitespace is trimmed. The credential is sent as a sensitive `Authorization: Bearer` header and rendered as `<redacted>` by `--show-config`, while the configured file path is omitted. Credentials are not accepted through CLI arguments, TOML, or URL user information, and both variables are removed from child Git and signing-process environments. Prefer the file form for mounted secrets and avoid placing direct tokens in shell history.
 
@@ -168,7 +168,7 @@ Normal commit hooks are intentionally not run because hooks can mutate content a
 
 - Git available in `PATH`;
 - Rust and Cargo for source installation;
-- an OpenAI-compatible Chat Completions endpoint;
+- an OpenAI-compatible Chat Completions or Responses endpoint;
 - a model that can reliably return strict JSON;
 - working Git commit signing unless signing is disabled.
 
@@ -252,6 +252,7 @@ git autocommit [OPTIONS]
 | Option | Behavior |
 |---|---|
 | `--base-url <URL>` | Override the OpenAI-compatible API base URL. |
+| `--transport <TRANSPORT>` | Select `chat` or `responses`; defaults to `responses`. |
 | `--model <MODEL>` | Override the model name. |
 | `--timeout <SECONDS>` | Override the HTTP timeout. |
 | `--prompt-dir <PATH>` | Load `system.md` and `plan.md` from another directory. |
@@ -275,6 +276,7 @@ Create `.git/autocommit.toml` in the repository:
 
 ```toml
 base_url = "http://127.0.0.1:8000/v1"
+transport = "responses"
 model = "dubnium-local"
 timeout_seconds = 120
 # max_diff_bytes = 64000
@@ -297,6 +299,7 @@ CLI > GIT_AUTOCOMMIT_* environment variables > .git/autocommit.toml > defaults
 | Setting | CLI | Environment | TOML | Default |
 |---|---|---|---|---|
 | API base URL | `--base-url` | `GIT_AUTOCOMMIT_BASE_URL` | `base_url` | `http://127.0.0.1:8000/v1` |
+| API transport | `--transport` | `GIT_AUTOCOMMIT_TRANSPORT` | `transport` | `responses` |
 | Model | `--model` | `GIT_AUTOCOMMIT_MODEL` | `model` | `dubnium-local` |
 | Bearer token | — | `GIT_AUTOCOMMIT_BEARER_TOKEN` | — | unset |
 | Bearer token file | — | `GIT_AUTOCOMMIT_BEARER_TOKEN_FILE` | — | unset |
@@ -360,7 +363,7 @@ If either override file is absent, the built-in prompt pair is used. Custom prom
 - Rename detection is disabled, so renames appear to the model as deletion/addition changes.
 - Default diff evidence is adaptively truncated to 12, 32, or 64 KB; configure `max_diff_bytes` explicitly when a repository genuinely needs a larger fixed context window.
 - The complete expanded prompt must fit within `max_prompt_bytes`, with 1024 bytes reserved for bounded repair metadata; repositories with unusually many or long paths may require a larger ceiling or a smaller staged set.
-- The endpoint must implement the expected OpenAI Chat Completions response shape.
+- The endpoint must implement the expected OpenAI Chat Completions or Responses request/response shape. Set `transport = "responses"` (or pass `--transport responses`) to use the Responses API; the endpoint suffix is selected automatically.
 - Token usage is available only when the endpoint returns OpenAI-compatible `usage` fields; missing fields are reported as unavailable rather than estimated.
 - Interactive review can commit, retry, or abort a complete validated plan; it does not provide an inline plan editor.
 - Commit hooks do not run.

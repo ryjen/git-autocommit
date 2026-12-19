@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, anyhow, bail};
-use clap::{ArgAction, Parser};
+use clap::{ArgAction, Parser, ValueEnum};
 use git_autocommit::validation::{PlanEntry, terminal_safe_path, validate_requested_plan};
 use reqwest::{
     StatusCode, Url,
@@ -51,6 +51,8 @@ const PLAN_PROMPT: &str = include_str!("../prompts/plan.md");
 struct Cli {
     #[arg(long)]
     base_url: Option<String>,
+    #[arg(long, value_enum)]
+    transport: Option<ApiTransport>,
     #[arg(long)]
     model: Option<String>,
     #[arg(long)]
@@ -86,6 +88,7 @@ struct Cli {
 #[serde(deny_unknown_fields)]
 struct FileConfig {
     base_url: Option<String>,
+    transport: Option<ApiTransport>,
     model: Option<String>,
     timeout_seconds: Option<f64>,
     prompt_dir: Option<PathBuf>,
@@ -103,6 +106,15 @@ struct FileConfig {
     small_diff_bytes: Option<usize>,
     staged_file_context_bytes: Option<usize>,
     truncation_marker: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, ValueEnum, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+#[value(rename_all = "lower")]
+enum ApiTransport {
+    Chat,
+    #[default]
+    Responses,
 }
 
 struct BearerToken(HeaderValue);
@@ -214,6 +226,7 @@ impl Serialize for BearerToken {
 #[derive(Debug, Serialize)]
 struct Settings {
     base_url: String,
+    transport: ApiTransport,
     model: String,
     bearer_token: Option<BearerToken>,
     timeout_seconds: f64,
@@ -237,7 +250,9 @@ struct Settings {
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 struct ModelTokenUsage {
+    #[serde(alias = "input_tokens")]
     prompt_tokens: Option<u64>,
+    #[serde(alias = "output_tokens")]
     completion_tokens: Option<u64>,
     total_tokens: Option<u64>,
 }
@@ -398,6 +413,14 @@ fn env_parse<T: std::str::FromStr>(name: &str) -> Result<Option<T>> {
         .transpose()
 }
 
+fn parse_transport(value: &str, source: &str) -> Result<ApiTransport> {
+    match value {
+        "chat" => Ok(ApiTransport::Chat),
+        "responses" => Ok(ApiTransport::Responses),
+        _ => bail!("{source} must be either chat or responses"),
+    }
+}
+
 fn load_file_config(path: &Path) -> Result<FileConfig> {
     if !path.exists() {
         return Ok(FileConfig::default());
@@ -467,6 +490,14 @@ fn resolve_toggle(
 }
 
 fn resolve_settings(cli: &Cli, config: FileConfig, config_path: PathBuf) -> Result<Settings> {
+    let env_transport = env_string("GIT_AUTOCOMMIT_TRANSPORT", None)
+        .map(|value| parse_transport(&value, "GIT_AUTOCOMMIT_TRANSPORT"))
+        .transpose()?;
+    let transport = cli
+        .transport
+        .or(env_transport)
+        .or(config.transport)
+        .unwrap_or_default();
     let timeout = cli
         .timeout
         .or(env_parse::<f64>("GIT_AUTOCOMMIT_TIMEOUT")?)
@@ -520,6 +551,7 @@ fn resolve_settings(cli: &Cli, config: FileConfig, config_path: PathBuf) -> Resu
             })
             .or(config.base_url)
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned()),
+        transport,
         model: cli
             .model
             .clone()
@@ -911,7 +943,7 @@ fn read_response_body<R: Read>(reader: R, max_bytes: usize) -> Result<Vec<u8>> {
     Ok(body)
 }
 
-fn model_request_url(base_url: &str) -> Result<Url> {
+fn model_request_url(base_url: &str, transport: ApiTransport) -> Result<Url> {
     let mut url = Url::parse(base_url).context("invalid local AI base_url")?;
     if !url.username().is_empty() || url.password().is_some() {
         bail!("local AI base_url must not include embedded credentials");
@@ -946,15 +978,45 @@ fn model_request_url(base_url: &str) -> Result<Url> {
         scheme => bail!("local AI base_url must use http or https, not {scheme}"),
     }
 
-    {
-        let mut segments = url
-            .path_segments_mut()
-            .map_err(|_| anyhow!("local AI base_url cannot be extended with a request path"))?;
-        segments.pop_if_empty();
-        segments.push("chat");
-        segments.push("completions");
+    let mut segments = url
+        .path_segments_mut()
+        .map_err(|_| anyhow!("local AI base_url cannot be extended with a request path"))?;
+    segments.pop_if_empty();
+    match transport {
+        ApiTransport::Chat => {
+            segments.push("chat");
+            segments.push("completions");
+        }
+        ApiTransport::Responses => {
+            segments.push("responses");
+        }
     }
+    drop(segments);
     Ok(url)
+}
+
+fn model_request_body(
+    transport: ApiTransport,
+    model: &str,
+    system: &str,
+    user: &str,
+) -> serde_json::Value {
+    match transport {
+        ApiTransport::Chat => json!({
+            "model": model,
+            "temperature": 0.1,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user}
+            ]
+        }),
+        ApiTransport::Responses => json!({
+            "model": model,
+            "temperature": 0.1,
+            "instructions": system,
+            "input": user
+        }),
+    }
 }
 
 fn reject_redirect(status: StatusCode) -> Result<()> {
@@ -967,10 +1029,24 @@ fn reject_redirect(status: StatusCode) -> Result<()> {
 }
 
 fn parse_model_plan_response(document: serde_json::Value) -> Result<ModelPlanResponse> {
-    let content = document["choices"][0]["message"]["content"]
-        .as_str()
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| anyhow!("local AI response message was not text"))?;
+    let content = if let Some(content) = document["choices"][0]["message"]["content"].as_str() {
+        content.to_owned()
+    } else if let Some(content) = document["output_text"].as_str() {
+        content.to_owned()
+    } else {
+        let output_text: String = document["output"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|item| item["content"].as_array().into_iter().flatten())
+            .filter(|item| item["type"] == "output_text")
+            .filter_map(|item| item["text"].as_str())
+            .collect();
+        if output_text.is_empty() {
+            bail!("local AI response message was not text");
+        }
+        output_text
+    };
     let usage = document
         .get("usage")
         .filter(|value| !value.is_null())
@@ -980,20 +1056,14 @@ fn parse_model_plan_response(document: serde_json::Value) -> Result<ModelPlanRes
 
 fn request_plan(settings: &Settings, system: &str, user: &str) -> Result<ModelPlanResponse> {
     validate_prompt_size(system, user, settings.max_prompt_bytes)?;
-    let request_url = model_request_url(&settings.base_url)?;
+    let request_url = model_request_url(&settings.base_url, settings.transport)?;
     let client = Client::builder()
         .no_proxy()
         .redirect(Policy::none())
         .timeout(Duration::from_secs_f64(settings.timeout_seconds))
         .build()?;
-    let mut request = client.post(request_url).json(&json!({
-        "model": settings.model,
-        "temperature": 0.1,
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user}
-        ]
-    }));
+    let request_body = model_request_body(settings.transport, &settings.model, system, user);
+    let mut request = client.post(request_url).json(&request_body);
     if let Some(token) = &settings.bearer_token {
         request = request.header(AUTHORIZATION, token.header_value());
     }
@@ -1333,6 +1403,34 @@ mod tests {
     }
 
     #[test]
+    fn transport_defaults_to_responses_and_can_be_overridden() {
+        assert_eq!(
+            settings_for(&[], FileConfig::default()).transport,
+            ApiTransport::Responses
+        );
+        assert_eq!(
+            settings_for(&["--transport", "responses"], FileConfig::default()).transport,
+            ApiTransport::Responses
+        );
+        assert_eq!(
+            settings_for(&["--transport", "chat"], FileConfig::default()).transport,
+            ApiTransport::Chat
+        );
+        assert_eq!(
+            settings_for(
+                &["--transport", "chat"],
+                FileConfig {
+                    transport: Some(ApiTransport::Responses),
+                    ..Default::default()
+                }
+            )
+            .transport,
+            ApiTransport::Chat
+        );
+        assert!(parse_transport("invalid", "test").is_err());
+    }
+
+    #[test]
     fn allows_https_and_loopback_http_model_endpoints() {
         for base_url in [
             "https://example.com/v1",
@@ -1342,12 +1440,12 @@ mod tests {
             "http://127.42.0.9:8000/v1",
             "http://[::1]:8000/v1",
         ] {
-            model_request_url(base_url).unwrap();
+            model_request_url(base_url, ApiTransport::Chat).unwrap();
         }
     }
 
     #[test]
-    fn appends_chat_completions_as_url_path_segments() {
+    fn appends_selected_transport_as_url_path_segments() {
         for (base_url, expected) in [
             (
                 "https://example.com",
@@ -1374,8 +1472,76 @@ mod tests {
                 "http://[::1]:8000/v1/chat/completions",
             ),
         ] {
-            assert_eq!(model_request_url(base_url).unwrap().as_str(), expected);
+            assert_eq!(
+                model_request_url(base_url, ApiTransport::Chat)
+                    .unwrap()
+                    .as_str(),
+                expected
+            );
         }
+        assert_eq!(
+            model_request_url("https://example.com/v1/", ApiTransport::Responses)
+                .unwrap()
+                .as_str(),
+            "https://example.com/v1/responses"
+        );
+    }
+
+    #[test]
+    fn responses_api_uses_responses_request_and_response_shapes() {
+        let body = model_request_body(
+            ApiTransport::Responses,
+            "test-model",
+            "system prompt",
+            "user prompt",
+        );
+        assert_eq!(
+            body,
+            json!({
+                "model": "test-model",
+                "temperature": 0.1,
+                "instructions": "system prompt",
+                "input": "user prompt"
+            })
+        );
+
+        let response = parse_model_plan_response(json!({
+            "output": [{
+                "type": "message",
+                "content": [{"type": "output_text", "text": "[]"}]
+            }],
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 2,
+                "total_tokens": 12
+            }
+        }))
+        .unwrap();
+        assert_eq!(response.content, "[]");
+        assert_eq!(
+            response.usage,
+            Some(ModelTokenUsage {
+                prompt_tokens: Some(10),
+                completion_tokens: Some(2),
+                total_tokens: Some(12)
+            })
+        );
+    }
+
+    #[test]
+    fn chat_transport_retains_chat_completions_request_shape() {
+        let body = model_request_body(ApiTransport::Chat, "test-model", "system", "user");
+        assert_eq!(
+            body,
+            json!({
+                "model": "test-model",
+                "temperature": 0.1,
+                "messages": [
+                    {"role": "system", "content": "system"},
+                    {"role": "user", "content": "user"}
+                ]
+            })
+        );
     }
 
     #[test]
@@ -1400,7 +1566,7 @@ mod tests {
             ),
             ("https://example.com/v1#", "must not include a fragment"),
         ] {
-            let error = model_request_url(base_url).unwrap_err();
+            let error = model_request_url(base_url, ApiTransport::Chat).unwrap_err();
             assert!(
                 error.to_string().contains(expected),
                 "unexpected error for {base_url}: {error:#}"
@@ -1417,17 +1583,17 @@ mod tests {
             "http://localhost.example:8000/v1",
             "http://localhost.:8000/v1",
         ] {
-            let error = model_request_url(base_url).unwrap_err();
+            let error = model_request_url(base_url, ApiTransport::Chat).unwrap_err();
             assert!(error.to_string().contains("allowed only on loopback"));
         }
     }
 
     #[test]
     fn rejects_invalid_or_unsupported_model_endpoint_urls() {
-        let invalid = model_request_url("not a URL").unwrap_err();
+        let invalid = model_request_url("not a URL", ApiTransport::Chat).unwrap_err();
         assert!(invalid.to_string().contains("invalid local AI base_url"));
 
-        let unsupported = model_request_url("ftp://127.0.0.1/v1").unwrap_err();
+        let unsupported = model_request_url("ftp://127.0.0.1/v1", ApiTransport::Chat).unwrap_err();
         assert!(unsupported.to_string().contains("must use http or https"));
     }
 
@@ -1723,6 +1889,25 @@ mod tests {
     }
 
     #[test]
+    fn conventional_subject_limit_counts_the_complete_subject_line() {
+        let valid = format!(
+            "fix: {}",
+            "x".repeat(MAX_COMMIT_SUBJECT_CHARS - "fix: ".len())
+        );
+        assert_eq!(valid.chars().count(), MAX_COMMIT_SUBJECT_CHARS);
+        assert!(validate_conventional_message(&valid).is_ok());
+
+        let invalid = format!("{valid}x");
+        assert!(validate_conventional_message(&invalid).is_err());
+        assert!(
+            validate_conventional_message(&invalid)
+                .unwrap_err()
+                .to_string()
+                .contains("subject exceeds 50 characters")
+        );
+    }
+
+    #[test]
     fn rejects_duplicate_paths() {
         let staged = vec!["a".to_owned()];
         let error = parse_plan(
@@ -1759,7 +1944,7 @@ mod tests {
                 "ci", "chore", "revert",
             ]),
             scope in prop::option::of("[A-Za-z0-9_./-]{1,12}"),
-            summary in "[A-Za-z][A-Za-z0-9_-]{0,30}",
+            summary in "[A-Za-z][A-Za-z0-9_-]{0,24}",
             breaking in any::<bool>(),
             body in prop::option::of("[A-Za-z][A-Za-z0-9 ._-]{0,40}"),
         ) {

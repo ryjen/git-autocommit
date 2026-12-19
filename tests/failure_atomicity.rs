@@ -173,7 +173,7 @@ fn start_plan_server() -> PlanServer {
         let request = read_request(&mut stream);
         let request_text = String::from_utf8_lossy(&request);
         assert!(
-            request_text.starts_with("POST /v1/chat/completions HTTP/1.1"),
+            request_text.starts_with("POST /v1/responses HTTP/1.1"),
             "unexpected request: {request_text}"
         );
         request_tx.send(()).expect("signal model request");
@@ -183,7 +183,7 @@ fn start_plan_server() -> PlanServer {
 
         let plan = r#"[{"message":"feat(core): update application behavior","files":["app.txt"]},{"message":"docs: revise usage guide","files":["docs/guide.md"]}]"#;
         let body = format!(
-            r#"{{"choices":[{{"message":{{"content":{}}}}}]}}"#,
+            r#"{{"output":[{{"type":"message","content":[{{"type":"output_text","text":{}}}]}}]}}"#,
             serde_json::to_string(plan).expect("serialize plan")
         );
         let response = format!(

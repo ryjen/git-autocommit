@@ -102,7 +102,7 @@ fn bearer_token_is_sent_and_show_config_redacts_it() {
         let request = read_request(&mut stream);
         let request_text = String::from_utf8_lossy(&request);
         assert!(
-            request_text.starts_with("POST /v1/chat/completions HTTP/1.1"),
+            request_text.starts_with("POST /v1/responses HTTP/1.1"),
             "unexpected request path: {request_text}"
         );
         let authorization = request_text.lines().find_map(|line| {
@@ -114,7 +114,7 @@ fn bearer_token_is_sent_and_show_config_redacts_it() {
 
         let plan = r#"[{"message":"test: commit staged change","files":["staged.txt"]}]"#;
         let body = format!(
-            r#"{{"choices":[{{"message":{{"content":{}}}}}]}}"#,
+            r#"{{"output":[{{"type":"message","content":[{{"type":"output_text","text":{}}}]}}]}}"#,
             serde_json::to_string(plan).unwrap()
         );
         let response = format!(
@@ -179,7 +179,7 @@ fn bearer_token_file_is_sent_and_show_config_redacts_source() {
 
         let plan = r#"[{"message":"test: commit staged change","files":["staged.txt"]}]"#;
         let body = format!(
-            r#"{{"choices":[{{"message":{{"content":{}}}}}]}}"#,
+            r#"{{"output":[{{"type":"message","content":[{{"type":"output_text","text":{}}}]}}]}}"#,
             serde_json::to_string(plan).unwrap()
         );
         let response = format!(
