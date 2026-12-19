@@ -237,7 +237,7 @@ pub fn evaluate_predictions(
 
     Ok(build_report(
         sample_metrics,
-        baseline.id(),
+        predictor_id,
         low_value_profile,
     ))
 }
@@ -351,7 +351,7 @@ fn leakage_commit_oids<'a>(record: &'a DatasetRecord, label: &str) -> Result<BTr
 
 fn build_report(
     sample_metrics: Vec<SampleMetrics>,
-    baseline: &'static str,
+    predictor_id: &str,
     low_value_profile: String,
 ) -> EvaluationReport {
     let aggregate = aggregate_metrics(sample_metrics.iter().collect());
