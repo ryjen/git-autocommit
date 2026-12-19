@@ -90,7 +90,7 @@ pub struct ExtractionManifest {
     pub observation_schema: &'static str,
     pub target_schema: &'static str,
     pub feature_profile: &'static str,
-    pub low_value_profile: &'static str,
+    pub low_value_profile: String,
     pub extractor_version: String,
     pub rename_detection: bool,
     pub content_bearing_features: bool,
@@ -212,14 +212,27 @@ pub fn build_corpus(config: &CorpusConfig) -> Result<CorpusManifest> {
     let mut manifests = Vec::with_capacity(split_ranges.len());
     let mut global_sample_ids = BTreeSet::new();
     let mut total_samples = 0usize;
+    let mut low_value_profile: Option<String> = None;
 
     for split in &split_ranges {
-        let (bytes, manifest, sample_ids) = build_split(config, split, &oid_algorithm)?;
+        let (bytes, manifest, sample_ids, split_profile) =
+            build_split(config, split, &oid_algorithm)?;
         if manifest.sample_count == 0 {
             bail!(
                 "{} split produced no eligible samples; refusing to publish an unusable corpus",
                 split.name
             );
+        }
+        match &low_value_profile {
+            Some(expected) if expected != &split_profile => {
+                bail!(
+                    "splits emitted mixed low_value_profile values: {:?} and {:?}",
+                    expected,
+                    split_profile
+                );
+            }
+            Some(_) => {}
+            None => low_value_profile = Some(split_profile),
         }
         for sample_id in sample_ids {
             if !global_sample_ids.insert(sample_id.clone()) {
@@ -232,6 +245,7 @@ pub fn build_corpus(config: &CorpusConfig) -> Result<CorpusManifest> {
         manifests.push(manifest);
     }
 
+    let low_value_profile = low_value_profile.context("corpus produced no samples")?;
     let history_fingerprint =
         history_fingerprint(&config.repo, &oid_algorithm, &history_start, &history_end)?;
     let manifest = CorpusManifest {
@@ -255,7 +269,7 @@ pub fn build_corpus(config: &CorpusConfig) -> Result<CorpusManifest> {
             observation_schema: "change.observation/v1",
             target_schema: "commit.structure/v1",
             feature_profile: "structural-v1",
-            low_value_profile: "git-autocommit-default-v1",
+            low_value_profile,
             extractor_version: format!("git-autocommit/{}", env!("CARGO_PKG_VERSION")),
             rename_detection: false,
             content_bearing_features: false,
@@ -307,11 +321,12 @@ fn build_split(
     config: &CorpusConfig,
     split: &SplitRange,
     oid_algorithm: &str,
-) -> Result<(Vec<u8>, SplitManifest, BTreeSet<String>)> {
+) -> Result<(Vec<u8>, SplitManifest, BTreeSet<String>, String)> {
     let mut bytes = Vec::new();
     let mut sample_ids = BTreeSet::new();
     let mut exclusions: BTreeMap<String, usize> = BTreeMap::new();
     let mut candidate_windows = 0usize;
+    let mut low_value_profile: Option<String> = None;
 
     for start in 0..split.commits.len() {
         for size in config.min_commits..=config.max_commits {
@@ -327,7 +342,8 @@ fn build_split(
             };
             let tip = split.commits[end - 1].clone();
 
-            let mut extract_config = ExtractConfig::new(config.repo.clone(), base, tip);
+            let mut extract_config =
+                ExtractConfig::new(config.repo.clone(), base.clone(), tip.clone());
             extract_config.min_commits = size;
             extract_config.max_commits = size;
             extract_config.max_paths = config.max_paths;
@@ -335,6 +351,19 @@ fn build_split(
 
             match extract(&extract_config) {
                 Ok(record) => {
+                    let record_profile = record.provenance.extraction.low_value_profile.to_owned();
+                    match &low_value_profile {
+                        Some(expected) if expected != &record_profile => {
+                            bail!(
+                                "{} split emitted mixed low_value_profile values: {:?} and {:?}",
+                                split.name,
+                                expected,
+                                record_profile
+                            );
+                        }
+                        Some(_) => {}
+                        None => low_value_profile = Some(record_profile),
+                    }
                     if !sample_ids.insert(record.sample_id.clone()) {
                         bail!(
                             "duplicate sample_id {:?} generated within {} split",
@@ -359,7 +388,9 @@ fn build_split(
                         return Err(error).with_context(|| {
                             format!(
                                 "unexpected extractor failure for {} window {}..{}",
-                                split.name, base, tip
+                                split.name,
+                                base,
+                                tip.as_str()
                             )
                         });
                     }
@@ -370,6 +401,12 @@ fn build_split(
 
     let file = format!("{}.jsonl", split.name);
     let blob_id = git_blob_id(&config.repo, oid_algorithm, &bytes)?;
+    let low_value_profile = low_value_profile.with_context(|| {
+        format!(
+            "{} split produced samples without a low_value_profile",
+            split.name
+        )
+    })?;
     let manifest = SplitManifest {
         name: split.name,
         file,
@@ -390,7 +427,7 @@ fn build_split(
         exclusions,
     };
 
-    Ok((bytes, manifest, sample_ids))
+    Ok((bytes, manifest, sample_ids, low_value_profile))
 }
 
 fn append_record(bytes: &mut Vec<u8>, record: &DatasetRecord) -> Result<()> {
