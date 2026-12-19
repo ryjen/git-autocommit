@@ -1,7 +1,9 @@
 #[path = "../research/predictive_baseline.rs"]
 mod predictive_baseline;
 
-use predictive_baseline::{BaselineKind, evaluate, parse_jsonl};
+use predictive_baseline::{
+    BaselineKind, evaluate, parse_jsonl, partition_from_groups, validate_records,
+};
 use serde_json::Value;
 
 const DATASET: &str = r#"{"schema":"predictive.dataset-record/v1","sample_id":"git-blob-sha1:one","observation":{"schema":"change.observation/v1","feature_profile":"structural-v1","paths":[{"id":"p0000","path":{"encoding":"utf8","value":"src/a.rs"},"status":"modified","binary":false,"additions":3,"deletions":1,"path_depth":2,"suffix":".rs","low_value":false},{"id":"p0001","path":{"encoding":"utf8","value":"src/b.rs"},"status":"modified","binary":false,"additions":2,"deletions":0,"path_depth":2,"suffix":".rs","low_value":false},{"id":"p0002","path":{"encoding":"utf8","value":"docs/guide.md"},"status":"modified","binary":false,"additions":5,"deletions":2,"path_depth":2,"suffix":".md","low_value":false}]},"target":{"schema":"commit.structure/v1","groups":[{"id":"g0000","paths":["p0000","p0001"],"source_commit_oids":["c1"]},{"id":"g0001","paths":["p0002"],"source_commit_oids":["c2"]}]},"provenance":{"oid_algorithm":"sha1","base_oid":"base","tip_oid":"tip","window_commit_oids":["c1","c2"],"extractor_version":"test","extraction":{"feature_profile":"structural-v1","low_value_profile":"git-autocommit-default-v2"}}}
@@ -35,6 +37,27 @@ fn duplicate_sample_ids_fail_closed() {
         error
             .to_string()
             .contains("duplicate evaluation dataset sample_id")
+    );
+}
+
+#[test]
+fn predicted_partition_requires_exact_path_coverage() {
+    let records = parse_jsonl(DATASET).unwrap();
+    validate_records(&records).unwrap();
+    let observation = &records[0].observation;
+
+    let groups = vec![
+        vec!["p0000".to_owned(), "p0001".to_owned()],
+        vec!["p0002".to_owned()],
+    ];
+    let partition = partition_from_groups(observation, &groups).unwrap();
+    assert_eq!(partition.group_count(), 2);
+
+    let error = partition_from_groups(observation, &[vec!["p0000".to_owned()]]).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("does not cover every observation path")
     );
 }
 

@@ -4,6 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 
 #[path = "../research/predictive_baseline.rs"]
+#[allow(dead_code)]
 mod predictive_baseline;
 
 use predictive_baseline::{BaselineKind, evaluate, parse_jsonl};
