@@ -15,7 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Security
 
-- Update locked `rustls` to 0.23.46 and `rustls-webpki` to 0.103.17, addressing RUSTSEC-2026-0349 and RUSTSEC-2026-0382 without weakening the `cargo-deny` advisory gate (#113).
+- Update locked TLS and HTTP dependencies, including `rustls` 0.23.46, `rustls-webpki` 0.103.17, `webpki-roots` 1.0.12, `serde_json` 1.0.157, `rustix` 1.1.6, `tokio` 1.54.2, and `url` 2.5.9, addressing newly published security advisories without weakening the `cargo-deny` advisory gate (#113).
 - Pin GitHub Actions and bound automated dependency-update groups; preserve exact-head CI and review requirements (#112).
 
 ### Changed
