@@ -15,7 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Security
 
-- Update locked `rustls` to 0.23.46, addressing RUSTSEC-2026-0349 without weakening the `cargo-deny` advisory gate (#113).
+- Update locked `rustls` to 0.23.46 and `rustls-webpki` to 0.103.17, addressing RUSTSEC-2026-0349 and RUSTSEC-2026-0382 without weakening the `cargo-deny` advisory gate (#113).
 - Pin GitHub Actions and bound automated dependency-update groups; preserve exact-head CI and review requirements (#112).
 
 ### Changed
