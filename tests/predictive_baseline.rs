@@ -1,11 +1,14 @@
 #[path = "../research/predictive_baseline.rs"]
+#[allow(dead_code)]
 mod predictive_baseline;
 
 use predictive_baseline::{
-    BaselineKind, evaluate, evaluate_nearest_neighbor, parse_jsonl, partition_from_groups,
-    validate_records,
+    BaselineKind, evaluate, evaluate_all_baselines, evaluate_nearest_neighbor, load_corpus,
+    parse_jsonl, partition_from_groups, validate_records,
 };
 use serde_json::Value;
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 const DATASET: &str = r#"{"schema":"predictive.dataset-record/v1","sample_id":"git-blob-sha1:one","observation":{"schema":"change.observation/v1","feature_profile":"structural-v1","paths":[{"id":"p0000","path":{"encoding":"utf8","value":"src/a.rs"},"status":"modified","binary":false,"additions":3,"deletions":1,"path_depth":2,"suffix":".rs","low_value":false},{"id":"p0001","path":{"encoding":"utf8","value":"src/b.rs"},"status":"modified","binary":false,"additions":2,"deletions":0,"path_depth":2,"suffix":".rs","low_value":false},{"id":"p0002","path":{"encoding":"utf8","value":"docs/guide.md"},"status":"modified","binary":false,"additions":5,"deletions":2,"path_depth":2,"suffix":".md","low_value":false}]},"target":{"schema":"commit.structure/v1","groups":[{"id":"g0000","paths":["p0000","p0001"],"source_commit_oids":["c1"]},{"id":"g0001","paths":["p0002"],"source_commit_oids":["c2"]}]},"provenance":{"oid_algorithm":"sha1","base_oid":"base","tip_oid":"tip","window_commit_oids":["c1","c2"],"extractor_version":"test","extraction":{"feature_profile":"structural-v1","low_value_profile":"git-autocommit-default-v2"}}}
 {"schema":"predictive.dataset-record/v1","sample_id":"git-blob-sha1:two","observation":{"schema":"change.observation/v1","feature_profile":"structural-v1","paths":[{"id":"p0000","path":{"encoding":"utf8","value":"Cargo.toml"},"status":"modified","binary":false,"additions":1,"deletions":1,"path_depth":1,"suffix":".toml","low_value":false},{"id":"p0001","path":{"encoding":"utf8","value":"Cargo.lock"},"status":"modified","binary":false,"additions":20,"deletions":10,"path_depth":1,"suffix":".lock","low_value":true}]},"target":{"schema":"commit.structure/v1","groups":[{"id":"g0000","paths":["p0000","p0001"],"source_commit_oids":["c3"]}]},"provenance":{"oid_algorithm":"sha1","base_oid":"base2","tip_oid":"tip2","window_commit_oids":["c3","c4"],"extractor_version":"test","extraction":{"feature_profile":"structural-v1","low_value_profile":"git-autocommit-default-v2"}}}"#;
@@ -260,4 +263,219 @@ fn nearest_neighbor_ties_do_not_use_exact_path_identity() {
 
     let report = evaluate_nearest_neighbor(&training, &[evaluation]).unwrap();
     assert_eq!(report.samples[0].predicted_group_count, 2);
+}
+
+#[test]
+fn all_baselines_report_the_same_held_out_sample_ids() {
+    let records = parse_jsonl(DATASET).unwrap();
+    let reports = evaluate_all_baselines(&records[..1], &records[1..]).unwrap();
+
+    assert_eq!(reports.len(), 4);
+    let expected = vec!["git-blob-sha1:two"];
+    for run in reports {
+        assert_eq!(
+            run.report
+                .samples
+                .iter()
+                .map(|sample| sample.sample_id.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn corpus_manifest_loads_with_digest_and_split_provenance() {
+    let fixture = CorpusFixture::new();
+    let corpus = load_corpus(&fixture.manifest_path, &fixture.repo, &["train"]).unwrap();
+    let manifest_bytes = std::fs::read(&fixture.manifest_path).unwrap();
+
+    assert_eq!(
+        corpus.provenance.manifest_digest,
+        format!("git-blob-sha1:{}", git_hash(&fixture.repo, &manifest_bytes))
+    );
+    let split = &corpus.splits["train"];
+    assert_eq!(split.records.len(), 1);
+    assert_eq!(split.provenance.sample_count, 1);
+    assert_eq!(split.provenance.exclusions["invalid"], 0);
+}
+
+#[test]
+fn corpus_loader_rejects_tampered_split_blob() {
+    let fixture = CorpusFixture::new();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(fixture.corpus_dir.join("train.jsonl"))
+        .unwrap()
+        .write_all(b"\n")
+        .unwrap();
+
+    let error = load_corpus(&fixture.manifest_path, &fixture.repo, &["train"])
+        .err()
+        .unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("blob ID does not match the manifest")
+    );
+}
+
+#[test]
+fn corpus_loader_rejects_manifest_sample_count_mismatch() {
+    let fixture = CorpusFixture::new();
+    let mut manifest: Value =
+        serde_json::from_slice(&std::fs::read(&fixture.manifest_path).unwrap()).unwrap();
+    manifest["splits"][0]["sample_count"] = serde_json::json!(2);
+    manifest["splits"][0]["candidate_windows"] = serde_json::json!(2);
+    manifest["total_samples"] = serde_json::json!(4);
+    std::fs::write(
+        &fixture.manifest_path,
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let error = load_corpus(&fixture.manifest_path, &fixture.repo, &["train"])
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("manifest declares 2"));
+}
+
+#[test]
+fn corpus_loader_rejects_split_profile_mismatch() {
+    let fixture = CorpusFixture::new();
+    let train_path = fixture.corpus_dir.join("train.jsonl");
+    let train = std::fs::read_to_string(&train_path).unwrap();
+    let train = train.replace("git-autocommit-default-v2", "git-autocommit-default-v1");
+    std::fs::write(&train_path, &train).unwrap();
+
+    let mut manifest: Value =
+        serde_json::from_slice(&std::fs::read(&fixture.manifest_path).unwrap()).unwrap();
+    manifest["splits"][0]["blob_id"] = serde_json::json!(format!(
+        "git-blob-sha1:{}",
+        git_hash(&fixture.repo, train.as_bytes())
+    ));
+    std::fs::write(
+        &fixture.manifest_path,
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let error = load_corpus(&fixture.manifest_path, &fixture.repo, &["train"])
+        .err()
+        .unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("low_value_profile does not match")
+    );
+}
+
+struct CorpusFixture {
+    _temp_dir: tempfile::TempDir,
+    repo: std::path::PathBuf,
+    corpus_dir: std::path::PathBuf,
+    manifest_path: std::path::PathBuf,
+}
+
+impl CorpusFixture {
+    fn new() -> Self {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let repo = temp_dir.path().join("repo");
+        let corpus_dir = temp_dir.path().join("corpus");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&corpus_dir).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "--quiet"])
+                .arg(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let records = DATASET.lines().collect::<Vec<_>>();
+        let test_record = records[1].replace("git-blob-sha1:two", "git-blob-sha1:three");
+        let split_contents = [records[0].to_owned(), records[1].to_owned(), test_record];
+        let names = ["train", "validation", "test"];
+        let first_oids = ["1", "3", "5"];
+        let last_oids = ["2", "4", "6"];
+        let splits = names
+            .iter()
+            .zip(split_contents.iter())
+            .zip(first_oids.iter().zip(last_oids.iter()))
+            .map(|((name, contents), (first_oid, last_oid))| {
+                let filename = format!("{name}.jsonl");
+                let contents = format!("{contents}\n");
+                std::fs::write(corpus_dir.join(&filename), &contents).unwrap();
+                serde_json::json!({
+                    "name": name,
+                    "file": filename,
+                    "blob_id": format!("git-blob-sha1:{}", git_hash(&repo, contents.as_bytes())),
+                    "first_commit_oid": first_oid.repeat(40),
+                    "last_commit_oid": last_oid.repeat(40),
+                    "commit_count": 2,
+                    "candidate_windows": 1,
+                    "sample_count": 1,
+                    "exclusions": {"invalid": 0}
+                })
+            })
+            .collect::<Vec<_>>();
+        let manifest = serde_json::json!({
+            "schema": "predictive.corpus-manifest/v1",
+            "split_policy": "explicit-temporal-boundaries/v1",
+            "history_fingerprint": format!("git-blob-sha1:{}", "a".repeat(40)),
+            "limits": {
+                "max_history_commits": 10,
+                "max_split_bytes": 1_000_000
+            },
+            "oid_algorithm": "sha1",
+            "git_version": "test",
+            "history": {
+                "start_oid": "1".repeat(40),
+                "end_oid": "6".repeat(40),
+                "train_end_oid": "2".repeat(40),
+                "validation_end_oid": "4".repeat(40),
+                "commit_count": 6
+            },
+            "extraction": {
+                "observation_schema": "change.observation/v1",
+                "target_schema": "commit.structure/v1",
+                "feature_profile": "structural-v1",
+                "low_value_profile": "git-autocommit-default-v2",
+                "extractor_version": "test",
+                "rename_detection": false,
+                "content_bearing_features": false,
+                "min_commits": 2,
+                "max_commits": 2,
+                "max_paths": 100,
+                "max_record_bytes": 100_000
+            },
+            "splits": splits,
+            "total_samples": 3
+        });
+        let manifest_path = corpus_dir.join("manifest.json");
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        Self {
+            _temp_dir: temp_dir,
+            repo,
+            corpus_dir,
+            manifest_path,
+        }
+    }
+}
+
+fn git_hash(repo: &std::path::Path, bytes: &[u8]) -> String {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["hash-object", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(bytes).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }

@@ -180,6 +180,30 @@ cargo run --example predictive_baseline -- \
 The command prints one `predictive.baseline-report/v1` JSON document. It does
 not contact a model endpoint or external service.
 
+For reproducible held-out evaluation, use the corpus manifest produced by
+`predictive_corpus` and select the evaluation split explicitly. The evaluator
+verifies the manifest and each selected split against Git blob IDs in the
+specified repository, checks the declared sample counts and feature profile,
+and includes manifest digest, split blob ID, exclusion counts, and per-baseline
+elapsed time in a `predictive.baseline-experiment/v1` report:
+
+```sh
+cargo run --example predictive_baseline -- \
+  --manifest ./corpus/manifest.json \
+  --repo . \
+  --split test \
+  --train-split train \
+  --baseline all \
+  --pretty
+```
+
+`--baseline all` evaluates all three deterministic baselines and
+nearest-neighbour transfer on the same held-out records. The training split
+must precede the selected validation or test split. A single manifest-bound
+baseline can omit `--train-split`; nearest-neighbour and `all` require it.
+Manifest mode accepts only split data located beside the manifest, with the
+filenames and blob IDs declared there.
+
 ## Local-model advisory comparison
 
 The research-only `predictive_advisory` example can compare a loopback
@@ -200,9 +224,9 @@ planner endpoint.
 Use only a declared held-out split for evaluation. The report includes the
 grouping metrics above, side-by-side scores against the three implemented
 deterministic baselines, request/response byte totals, and per-sample
-latencies. Until the stronger-baseline and split-manifest work in #92 and #102
-is complete, these outputs are diagnostic prototypes, not evidence for runtime
-integration.
+latencies. These outputs are diagnostic prototypes, not evidence for runtime
+integration; the manifest-bound baseline evaluator provides reproducible
+comparison for offline experiments.
 
 The evaluator contacts only a loopback endpoint and sends a bounded
 `jev.structural-state/v1` projection. It uses ephemeral path IDs, bounded file
@@ -227,8 +251,13 @@ For held-out claims:
 - retain exclusion counts and split-manifest digest with the experiment result;
 - report temporal and repository holdouts separately when both exist.
 
-Nearest-neighbour and fitted baselines will require explicit training and
-evaluation inputs with disjoint sample identities.
+Manifest mode enforces the declared split digest, record count, and feature
+profile, and records the split's exclusion counts in the result. Nearest-
+neighbour transfer additionally requires an earlier explicit training split
+and rejects overlapping sample identities or historical commit windows. A
+conventional fitted baseline remains deferred until corpus size and measured
+performance justify it. Portable peak-memory measurement is not included;
+reports record per-baseline elapsed time only.
 
 ## Decision boundary
 
