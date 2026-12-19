@@ -176,7 +176,7 @@ pub struct SegmentMetrics {
 #[derive(Debug, Clone, Serialize)]
 pub struct EvaluationReport {
     pub schema: &'static str,
-    pub baseline: &'static str,
+    pub baseline: String,
     pub observation_schema: &'static str,
     pub feature_profile: &'static str,
     pub low_value_profile: String,
@@ -207,13 +207,31 @@ pub fn parse_jsonl(input: &str) -> Result<Vec<DatasetRecord>> {
 }
 
 pub fn evaluate(records: &[DatasetRecord], baseline: BaselineKind) -> Result<EvaluationReport> {
-    let low_value_profile = validate_record_set(records, "evaluation")?;
+    let predictions = records
+        .iter()
+        .map(|record| predict(&record.observation, baseline))
+        .collect::<Result<Vec<_>>>()?;
+    evaluate_predictions(records, &predictions, baseline.id())
+}
 
+pub fn evaluate_predictions(
+    records: &[DatasetRecord],
+    predictions: &[Partition],
+    predictor_id: &str,
+) -> Result<EvaluationReport> {
+    if records.len() != predictions.len() {
+        bail!(
+            "prediction count {} does not match evaluation record count {}",
+            predictions.len(),
+            records.len()
+        );
+    }
+
+    let low_value_profile = validate_record_set(records, "evaluation")?;
     let mut sample_metrics = Vec::with_capacity(records.len());
-    for record in records {
-        let predicted = predict(&record.observation, baseline)?;
+    for (record, predicted) in records.iter().zip(predictions) {
         let target = target_partition(record)?;
-        sample_metrics.push(score_sample(record, &target, &predicted)?);
+        sample_metrics.push(score_sample(record, &target, predicted)?);
     }
 
     let aggregate = aggregate_metrics(sample_metrics.iter().collect());
@@ -243,7 +261,7 @@ pub fn evaluate(records: &[DatasetRecord], baseline: BaselineKind) -> Result<Eva
 
     Ok(EvaluationReport {
         schema: "predictive.baseline-report/v1",
-        baseline: baseline.id(),
+        baseline: predictor_id.to_owned(),
         observation_schema: "change.observation/v1",
         feature_profile: "structural-v1",
         low_value_profile,
@@ -256,6 +274,48 @@ pub fn evaluate(records: &[DatasetRecord], baseline: BaselineKind) -> Result<Eva
         by_change_size,
         samples: sample_metrics,
     })
+}
+
+pub fn validate_records(records: &[DatasetRecord]) -> Result<()> {
+    validate_record_set(records, "evaluation").map(|_| ())
+}
+
+pub fn partition_from_groups(
+    observation: &Observation,
+    groups: &[Vec<String>],
+) -> Result<Partition> {
+    validate_observation(observation)?;
+    if groups.is_empty() {
+        bail!("prediction contains no groups");
+    }
+
+    let index_by_id: BTreeMap<&str, usize> = observation
+        .paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| (path.id.as_str(), index))
+        .collect();
+    let mut labels = vec![usize::MAX; observation.paths.len()];
+
+    for (group_index, group) in groups.iter().enumerate() {
+        if group.is_empty() {
+            bail!("prediction contains an empty group");
+        }
+        for id in group {
+            let index = *index_by_id
+                .get(id.as_str())
+                .with_context(|| format!("prediction references unknown path ID {id:?}"))?;
+            if labels[index] != usize::MAX {
+                bail!("prediction assigns path ID {id:?} more than once");
+            }
+            labels[index] = group_index;
+        }
+    }
+
+    if labels.contains(&usize::MAX) {
+        bail!("prediction does not cover every observation path ID exactly once");
+    }
+    Ok(Partition { labels })
 }
 
 /// Predict from the observation only.

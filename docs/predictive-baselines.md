@@ -139,6 +139,39 @@ parent-directory
 The command prints one `predictive.baseline-report/v1` JSON document. It does
 not contact a model endpoint or external service.
 
+## Local-model advisory comparison
+
+The research-only `predictive_advisory` example can compare a loopback
+OpenAI-compatible model with historical commit-grouping labels:
+
+```sh
+cargo run --example predictive_advisory -- \
+  --input ./held-out-samples.jsonl \
+  --prediction-url http://127.0.0.1:8121/v1 \
+  --model jevk5-4b \
+  --pretty
+```
+
+The URL may instead come from `GIT_AUTOCOMMIT_PREDICTION_URL`; this setting is
+separate from `GIT_AUTOCOMMIT_BASE_URL`, which remains the primary commit
+planner endpoint.
+
+Use only a declared held-out split for evaluation. The report includes the
+grouping metrics above, side-by-side scores against the three implemented
+deterministic baselines, request/response byte totals, and per-sample
+latencies. Until the stronger-baseline and split-manifest work in #92 and #102
+is complete, these outputs are diagnostic prototypes, not evidence for runtime
+integration.
+
+The evaluator contacts only a loopback endpoint and sends a bounded
+`jev.structural-state/v1` projection. It uses ephemeral path IDs, bounded file
+classes and change-size buckets, and anonymized same-parent relationships. It
+does not send exact paths, source, diffs, sample IDs, historical targets,
+provenance, or commit messages. Predictions are validated as an exact
+partition of the supplied paths before scoring. The example is not connected
+to normal `git-autocommit`; it cannot influence commits and does not generate
+Conventional Commit messages.
+
 ## Reproducibility boundary
 
 The initial evaluator intentionally does not choose train/validation/test splits
