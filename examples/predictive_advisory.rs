@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 #[path = "../research/predictive_advisory.rs"]
 mod predictive_advisory;
+#[allow(dead_code)]
 #[path = "../research/predictive_baseline.rs"]
 mod predictive_baseline;
 
