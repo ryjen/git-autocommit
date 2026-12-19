@@ -99,11 +99,11 @@ fn usage_server() -> (String, thread::JoinHandle<()>) {
         let (mut stream, _) = listener.accept().expect("accept model request");
         let request = read_request(&mut stream);
         let request_text = String::from_utf8_lossy(&request);
-        assert!(request_text.starts_with("POST /v1/chat/completions HTTP/1.1"));
+        assert!(request_text.starts_with("POST /v1/responses HTTP/1.1"));
 
         let plan = r#"[{"message":"fix: update application behavior","files":["app.txt"]}]"#;
         let body = format!(
-            r#"{{"choices":[{{"message":{{"content":{}}}}}],"usage":{{"prompt_tokens":321,"completion_tokens":17,"total_tokens":338}}}}"#,
+            r#"{{"output":[{{"type":"message","content":[{{"type":"output_text","text":{}}}]}}],"usage":{{"input_tokens":321,"output_tokens":17,"total_tokens":338}}}}"#,
             serde_json::to_string(plan).expect("serialize plan")
         );
         let response = format!(

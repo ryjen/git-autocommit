@@ -24,6 +24,15 @@ it verifies that neither has changed. Generated commits are signed by default. N
 .BI --base-url " URL"
 Override the OpenAI-compatible API base URL.
 .TP
+.BI --transport " TRANSPORT"
+Select the
+.B chat
+or
+.B responses
+API transport.
+The default is
+.BR responses .
+.TP
 .BI --model " MODEL"
 Override the model name.
 .TP
@@ -125,12 +134,15 @@ or an equivalent persistent configuration. Piped input is never interpreted as a
 .SH MODEL USAGE
 When
 .B --show-usage
-is set, successful model responses are counted and OpenAI-compatible
-.BR usage.prompt_tokens ,
-.BR usage.completion_tokens ,
+is set, successful model responses are counted and usage fields are accumulated across the initial planning request, automatic repair, and human retries. Chat Completions
+.B prompt_tokens
 and
-.B usage.total_tokens
-fields are accumulated across the initial planning request, automatic repair, and human retries.
+.B completion_tokens
+and Responses
+.B input_tokens
+and
+.B output_tokens
+are reported as prompt and completion tokens respectively.
 .PP
 The summary is written to standard error so the commit-plan output on standard output is unchanged. Each token field also reports how many responses supplied that field. Missing or partial usage objects do not fail planning and are not replaced with byte-based estimates. No additional request is made solely to obtain usage.
 .SH CONFIGURATION
@@ -140,6 +152,7 @@ Precedence is command-line options, environment variables, repository configurat
 .PP
 Supported TOML keys are
 .BR base_url ,
+.BR transport ,
 .BR model ,
 .BR timeout_seconds ,
 .BR prompt_dir ,
@@ -151,8 +164,28 @@ Supported TOML keys are
 and
 .BR review_before_commit .
 .PP
+.B base_url
+must contain the API root without an endpoint suffix. The selected
+.B transport
+appends either
+.B chat/completions
+or
+.BR responses ,
+and selects the corresponding request and response format. The default transport is
+.BR responses .
+.PP
+The
+.B transport
+TOML key and
+.B GIT_AUTOCOMMIT_TRANSPORT
+environment variable accept
+.B chat
+or
+.BR responses .
+.PP
 Supported environment variables are
 .BR GIT_AUTOCOMMIT_BASE_URL ,
+.BR GIT_AUTOCOMMIT_TRANSPORT ,
 .BR GIT_AUTOCOMMIT_MODEL ,
 .BR GIT_AUTOCOMMIT_TIMEOUT ,
 .BR GIT_AUTOCOMMIT_PROMPT_DIR ,
