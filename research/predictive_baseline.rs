@@ -2,11 +2,21 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+use std::time::Instant;
+
+#[path = "git_object.rs"]
+mod git_object;
 
 pub const SINGLE_GROUP_BASELINE: &str = "sanity-single-group/v1";
 pub const SINGLETON_BASELINE: &str = "sanity-singleton/v1";
 pub const PARENT_DIRECTORY_BASELINE: &str = "parent-directory/v1";
 pub const NEAREST_NEIGHBOR_BASELINE: &str = "nearest-neighbor-transfer/v1";
+const CORPUS_MANIFEST_SCHEMA: &str = "predictive.corpus-manifest/v1";
+pub const CORPUS_EXPERIMENT_SCHEMA: &str = "predictive.baseline-experiment/v1";
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_BASELINE_SPLIT_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BaselineKind {
@@ -191,6 +201,119 @@ pub struct EvaluationReport {
     pub samples: Vec<SampleMetrics>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpusManifestFile {
+    schema: String,
+    split_policy: String,
+    history_fingerprint: String,
+    limits: CorpusLimits,
+    oid_algorithm: String,
+    git_version: String,
+    history: CorpusHistory,
+    extraction: CorpusExtraction,
+    splits: Vec<CorpusSplit>,
+    total_samples: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpusLimits {
+    max_history_commits: usize,
+    max_split_bytes: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpusHistory {
+    start_oid: String,
+    end_oid: String,
+    train_end_oid: String,
+    validation_end_oid: String,
+    commit_count: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpusExtraction {
+    observation_schema: String,
+    target_schema: String,
+    feature_profile: String,
+    low_value_profile: String,
+    extractor_version: String,
+    rename_detection: bool,
+    content_bearing_features: bool,
+    min_commits: usize,
+    max_commits: usize,
+    max_paths: usize,
+    max_record_bytes: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpusSplit {
+    name: String,
+    file: String,
+    blob_id: String,
+    first_commit_oid: String,
+    last_commit_oid: String,
+    commit_count: usize,
+    candidate_windows: usize,
+    sample_count: usize,
+    exclusions: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CorpusProvenance {
+    pub schema: String,
+    pub manifest_digest: String,
+    pub split_policy: String,
+    pub history_fingerprint: String,
+    pub oid_algorithm: String,
+    pub git_version: String,
+    pub observation_schema: String,
+    pub target_schema: String,
+    pub feature_profile: String,
+    pub low_value_profile: String,
+    pub total_samples: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CorpusSplitProvenance {
+    pub name: String,
+    pub blob_id: String,
+    pub sample_count: usize,
+    pub exclusions: BTreeMap<String, usize>,
+}
+
+#[derive(Debug)]
+pub struct LoadedCorpusSplit {
+    pub provenance: CorpusSplitProvenance,
+    pub records: Vec<DatasetRecord>,
+}
+
+#[derive(Debug)]
+pub struct LoadedCorpus {
+    pub provenance: CorpusProvenance,
+    pub splits: BTreeMap<String, LoadedCorpusSplit>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TimedBaselineReport {
+    pub baseline: String,
+    pub elapsed_milliseconds: f64,
+    pub report: EvaluationReport,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CorpusExperimentReport {
+    pub schema: &'static str,
+    pub corpus: CorpusProvenance,
+    pub training: Option<CorpusSplitProvenance>,
+    pub evaluation: CorpusSplitProvenance,
+    pub baselines: Vec<TimedBaselineReport>,
+}
+
 pub fn parse_jsonl(input: &str) -> Result<Vec<DatasetRecord>> {
     let mut records = Vec::new();
     for (index, line) in input.lines().enumerate() {
@@ -205,6 +328,267 @@ pub fn parse_jsonl(input: &str) -> Result<Vec<DatasetRecord>> {
         bail!("dataset input contains no records");
     }
     Ok(records)
+}
+
+pub fn load_corpus(
+    manifest_path: &Path,
+    repo: &Path,
+    requested_splits: &[&str],
+) -> Result<LoadedCorpus> {
+    if requested_splits.is_empty() {
+        bail!("at least one corpus split must be selected");
+    }
+
+    let manifest_size = fs::metadata(manifest_path)
+        .with_context(|| format!("unable to inspect {}", manifest_path.display()))?
+        .len();
+    if manifest_size > MAX_MANIFEST_BYTES {
+        bail!(
+            "corpus manifest is {manifest_size} bytes, exceeding the {MAX_MANIFEST_BYTES}-byte limit"
+        );
+    }
+    let manifest_bytes = fs::read(manifest_path)
+        .with_context(|| format!("unable to read {}", manifest_path.display()))?;
+    let manifest: CorpusManifestFile = serde_json::from_slice(&manifest_bytes)
+        .context("invalid predictive corpus manifest JSON")?;
+    validate_corpus_manifest(&manifest)?;
+
+    let manifest_object_id = git_object::hash_object(repo, &manifest_bytes)
+        .context("unable to hash predictive corpus manifest")?;
+    let manifest_digest = format!("git-blob-{}:{manifest_object_id}", manifest.oid_algorithm);
+    let manifest_dir = manifest_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut splits = BTreeMap::new();
+    let mut selected_sample_ids = BTreeSet::new();
+
+    for requested in requested_splits {
+        if splits.contains_key(*requested) {
+            bail!("corpus split {requested:?} was selected more than once");
+        }
+        let split = manifest
+            .splits
+            .iter()
+            .find(|split| split.name == *requested)
+            .with_context(|| format!("corpus manifest has no {requested:?} split"))?;
+        let path = manifest_dir.join(&split.file);
+        let split_size = fs::metadata(&path)
+            .with_context(|| format!("unable to inspect corpus split {}", path.display()))?
+            .len();
+        if split_size > manifest.limits.max_split_bytes as u64
+            || split_size > MAX_BASELINE_SPLIT_BYTES
+        {
+            bail!(
+                "corpus split {} is {split_size} bytes, exceeding the declared or evaluator limit",
+                split.name
+            );
+        }
+        let bytes = fs::read(&path)
+            .with_context(|| format!("unable to read corpus split {}", path.display()))?;
+        let actual_blob_id = git_object::hash_object(repo, &bytes)
+            .with_context(|| format!("unable to hash corpus split {}", path.display()))?;
+        let actual_blob_id = format!("git-blob-{}:{actual_blob_id}", manifest.oid_algorithm);
+        if actual_blob_id != split.blob_id {
+            bail!(
+                "corpus split {} blob ID does not match the manifest",
+                split.name
+            );
+        }
+        let input = std::str::from_utf8(&bytes)
+            .with_context(|| format!("corpus split {} is not valid UTF-8", split.name))?;
+        if input
+            .lines()
+            .any(|line| line.len() > manifest.extraction.max_record_bytes)
+        {
+            bail!(
+                "corpus split {} contains a record exceeding the manifest record-size limit",
+                split.name
+            );
+        }
+        let records = parse_jsonl(input)
+            .with_context(|| format!("unable to parse corpus split {}", split.name))?;
+        let low_value_profile = validate_record_set(&records, &split.name)?;
+        if low_value_profile != manifest.extraction.low_value_profile {
+            bail!(
+                "corpus split {} low_value_profile does not match the manifest",
+                split.name
+            );
+        }
+        if records.len() != split.sample_count {
+            bail!(
+                "corpus split {} has {} records but the manifest declares {}",
+                split.name,
+                records.len(),
+                split.sample_count
+            );
+        }
+        for record in &records {
+            if !selected_sample_ids.insert(record.sample_id.clone()) {
+                bail!(
+                    "sample_id {:?} appears in more than one selected corpus split",
+                    record.sample_id
+                );
+            }
+        }
+
+        splits.insert(
+            split.name.clone(),
+            LoadedCorpusSplit {
+                provenance: CorpusSplitProvenance {
+                    name: split.name.clone(),
+                    blob_id: split.blob_id.clone(),
+                    sample_count: split.sample_count,
+                    exclusions: split.exclusions.clone(),
+                },
+                records,
+            },
+        );
+    }
+
+    Ok(LoadedCorpus {
+        provenance: CorpusProvenance {
+            schema: manifest.schema,
+            manifest_digest,
+            split_policy: manifest.split_policy,
+            history_fingerprint: manifest.history_fingerprint,
+            oid_algorithm: manifest.oid_algorithm,
+            git_version: manifest.git_version,
+            observation_schema: manifest.extraction.observation_schema,
+            target_schema: manifest.extraction.target_schema,
+            feature_profile: manifest.extraction.feature_profile,
+            low_value_profile: manifest.extraction.low_value_profile,
+            total_samples: manifest.total_samples,
+        },
+        splits,
+    })
+}
+
+fn validate_corpus_manifest(manifest: &CorpusManifestFile) -> Result<()> {
+    if manifest.schema != CORPUS_MANIFEST_SCHEMA {
+        bail!("unsupported corpus manifest schema {:?}", manifest.schema);
+    }
+    if manifest.split_policy != "explicit-temporal-boundaries/v1" {
+        bail!(
+            "unsupported corpus split policy {:?}",
+            manifest.split_policy
+        );
+    }
+    if !matches!(manifest.oid_algorithm.as_str(), "sha1" | "sha256") {
+        bail!(
+            "unsupported corpus Git object format {:?}",
+            manifest.oid_algorithm
+        );
+    }
+    validate_git_blob_id(&manifest.history_fingerprint, &manifest.oid_algorithm)
+        .context("invalid corpus history fingerprint")?;
+    if manifest.git_version.is_empty() {
+        bail!("corpus manifest has an empty Git version");
+    }
+    if manifest.limits.max_history_commits == 0
+        || manifest.limits.max_split_bytes == 0
+        || manifest.history.commit_count == 0
+        || manifest.history.commit_count > manifest.limits.max_history_commits
+    {
+        bail!("corpus history or resource limits are invalid");
+    }
+    for oid in [
+        &manifest.history.start_oid,
+        &manifest.history.end_oid,
+        &manifest.history.train_end_oid,
+        &manifest.history.validation_end_oid,
+    ] {
+        validate_git_oid(oid, &manifest.oid_algorithm)
+            .context("corpus history contains an invalid commit OID")?;
+    }
+
+    let extraction = &manifest.extraction;
+    if extraction.observation_schema != "change.observation/v1"
+        || extraction.target_schema != "commit.structure/v1"
+        || extraction.feature_profile != "structural-v1"
+        || extraction.low_value_profile.is_empty()
+        || extraction.extractor_version.is_empty()
+        || extraction.rename_detection
+        || extraction.content_bearing_features
+        || extraction.min_commits < 2
+        || extraction.max_commits < extraction.min_commits
+        || extraction.max_paths == 0
+        || extraction.max_record_bytes == 0
+    {
+        bail!("corpus extraction metadata is unsupported or invalid");
+    }
+
+    let expected_names = ["train", "validation", "test"];
+    if manifest.splits.len() != expected_names.len() {
+        bail!("corpus manifest must declare train, validation, and test splits");
+    }
+    let mut total_samples = 0usize;
+    let mut total_commits = 0usize;
+    for (split, expected_name) in manifest.splits.iter().zip(expected_names) {
+        if split.name != expected_name || split.file != format!("{expected_name}.jsonl") {
+            bail!("corpus splits must be ordered and named train, validation, test");
+        }
+        validate_git_blob_id(&split.blob_id, &manifest.oid_algorithm)
+            .with_context(|| format!("invalid {} split blob ID", split.name))?;
+        for oid in [&split.first_commit_oid, &split.last_commit_oid] {
+            validate_git_oid(oid, &manifest.oid_algorithm)
+                .with_context(|| format!("{} split has an invalid commit OID", split.name))?;
+        }
+        if split.sample_count == 0
+            || split.commit_count == 0
+            || split.candidate_windows < split.sample_count
+        {
+            bail!("{} split counts are invalid", split.name);
+        }
+        let excluded_count = split
+            .exclusions
+            .values()
+            .try_fold(0usize, |total, count| total.checked_add(*count))
+            .context("corpus exclusion count overflow")?;
+        if split.sample_count.checked_add(excluded_count) != Some(split.candidate_windows) {
+            bail!(
+                "{} split candidate count does not equal samples plus exclusions",
+                split.name
+            );
+        }
+        total_samples = total_samples
+            .checked_add(split.sample_count)
+            .context("corpus sample count overflow")?;
+        total_commits = total_commits
+            .checked_add(split.commit_count)
+            .context("corpus commit count overflow")?;
+    }
+    if manifest.splits[0].first_commit_oid != manifest.history.start_oid
+        || manifest.splits[0].last_commit_oid != manifest.history.train_end_oid
+        || manifest.splits[1].last_commit_oid != manifest.history.validation_end_oid
+        || manifest.splits[2].last_commit_oid != manifest.history.end_oid
+    {
+        bail!("corpus split boundaries do not match the history manifest");
+    }
+    if total_samples != manifest.total_samples || total_commits != manifest.history.commit_count {
+        bail!("corpus totals do not match the split manifest");
+    }
+    Ok(())
+}
+
+fn validate_git_blob_id(blob_id: &str, algorithm: &str) -> Result<()> {
+    let prefix = format!("git-blob-{algorithm}:");
+    let object_id = blob_id
+        .strip_prefix(&prefix)
+        .context("Git blob ID has an unexpected algorithm prefix")?;
+    validate_git_oid(object_id, algorithm)
+}
+
+fn validate_git_oid(oid: &str, algorithm: &str) -> Result<()> {
+    let expected_length = match algorithm {
+        "sha1" => 40,
+        "sha256" => 64,
+        _ => bail!("unsupported Git object format {algorithm:?}"),
+    };
+    if oid.len() != expected_length || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("object ID has an invalid length or encoding");
+    }
+    Ok(())
 }
 
 pub fn evaluate(records: &[DatasetRecord], baseline: BaselineKind) -> Result<EvaluationReport> {
@@ -299,6 +683,67 @@ pub fn evaluate_nearest_neighbor(
         NEAREST_NEIGHBOR_BASELINE,
         evaluation_low_value_profile,
     ))
+}
+
+pub fn evaluate_timed(
+    records: &[DatasetRecord],
+    baseline: BaselineKind,
+) -> Result<TimedBaselineReport> {
+    timed_report(baseline.id(), || evaluate(records, baseline))
+}
+
+pub fn evaluate_nearest_neighbor_timed(
+    training: &[DatasetRecord],
+    evaluation: &[DatasetRecord],
+) -> Result<TimedBaselineReport> {
+    timed_report(NEAREST_NEIGHBOR_BASELINE, || {
+        evaluate_nearest_neighbor(training, evaluation)
+    })
+}
+
+pub fn evaluate_all_baselines(
+    training: &[DatasetRecord],
+    evaluation: &[DatasetRecord],
+) -> Result<Vec<TimedBaselineReport>> {
+    let mut reports = Vec::with_capacity(4);
+    for baseline in [
+        BaselineKind::SingleGroup,
+        BaselineKind::Singleton,
+        BaselineKind::ParentDirectory,
+    ] {
+        reports.push(evaluate_timed(evaluation, baseline)?);
+    }
+    reports.push(evaluate_nearest_neighbor_timed(training, evaluation)?);
+
+    let expected_sample_ids: Vec<&str> = reports[0]
+        .report
+        .samples
+        .iter()
+        .map(|sample| sample.sample_id.as_str())
+        .collect();
+    if reports.iter().any(|run| {
+        run.report
+            .samples
+            .iter()
+            .map(|sample| sample.sample_id.as_str())
+            .ne(expected_sample_ids.iter().copied())
+    }) {
+        bail!("baseline comparison produced inconsistent evaluation sample IDs");
+    }
+    Ok(reports)
+}
+
+fn timed_report(
+    baseline: &str,
+    evaluate: impl FnOnce() -> Result<EvaluationReport>,
+) -> Result<TimedBaselineReport> {
+    let started = Instant::now();
+    let report = evaluate()?;
+    Ok(TimedBaselineReport {
+        baseline: baseline.to_owned(),
+        elapsed_milliseconds: started.elapsed().as_secs_f64() * 1_000.0,
+        report,
+    })
 }
 
 fn window_commit_oids<'a>(record: &'a DatasetRecord, label: &str) -> Result<Vec<&'a str>> {

@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tempfile::Builder;
 
+#[path = "git_object.rs"]
+mod git_object;
+
 use crate::predictive_dataset::{DatasetRecord, ExtractConfig, extract};
 
 const MANIFEST_SCHEMA: &str = "predictive.corpus-manifest/v1";
@@ -591,7 +594,7 @@ fn history_fingerprint(
 }
 
 fn git_blob_id(repo: &Path, oid_algorithm: &str, bytes: &[u8]) -> Result<String> {
-    let digest = git_text(repo, &["hash-object", "--stdin"], Some(bytes))?;
+    let digest = git_object::hash_object(repo, bytes)?;
     Ok(format!("git-blob-{oid_algorithm}:{digest}"))
 }
 
