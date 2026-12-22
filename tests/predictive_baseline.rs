@@ -370,6 +370,34 @@ fn corpus_loader_rejects_split_profile_mismatch() {
     );
 }
 
+#[test]
+fn rejects_rehashed_future_records_in_train() {
+    let fixture = CorpusFixture::new();
+    let mut data: Value =
+        serde_json::from_slice(&std::fs::read(&fixture.manifest_path).unwrap()).unwrap();
+    let dir = &fixture.corpus_dir;
+    std::fs::copy(dir.join("test.jsonl"), dir.join("train.jsonl")).unwrap();
+    data["splits"][0]["blob_id"] = data["splits"][2]["blob_id"].clone();
+    std::fs::write(&fixture.manifest_path, data.to_string()).unwrap();
+    let error = load_corpus(&fixture.manifest_path, &fixture.repo, &["train"])
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("outside declared split"));
+}
+
+#[test]
+fn rejects_contradictory_corpus_policy() {
+    let fixture = CorpusFixture::new();
+    let mut data: Value =
+        serde_json::from_slice(&std::fs::read(&fixture.manifest_path).unwrap()).unwrap();
+    data["extraction"]["max_paths"] = serde_json::json!(1);
+    std::fs::write(&fixture.manifest_path, data.to_string()).unwrap();
+    let error = load_corpus(&fixture.manifest_path, &fixture.repo, &["train"])
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("extraction policy"));
+}
+
 struct CorpusFixture {
     _temp_dir: tempfile::TempDir,
     repo: std::path::PathBuf,
@@ -386,24 +414,64 @@ impl CorpusFixture {
         std::fs::create_dir_all(&corpus_dir).unwrap();
         assert!(
             Command::new("git")
-                .args(["init", "--quiet"])
+                .args(["init", "--quiet", "--object-format=sha1"])
                 .arg(&repo)
                 .status()
                 .unwrap()
                 .success()
         );
 
-        let records = DATASET.lines().collect::<Vec<_>>();
-        let test_record = records[1].replace("git-blob-sha1:two", "git-blob-sha1:three");
-        let split_contents = [records[0].to_owned(), records[1].to_owned(), test_record];
+        let mut ids = Vec::new();
+        for _ in 0..7 {
+            let mut git = Command::new("git");
+            git.arg("-C").arg(&repo).args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "--quiet",
+                "-m",
+                "fixture",
+            ]);
+            assert!(git.status().unwrap().success());
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            ids.push(String::from_utf8(output.stdout).unwrap().trim().to_owned());
+        }
+        use predictive_baseline::corpus_history::history_fingerprint;
+
+        let fingerprint = history_fingerprint(&repo, "sha1", &ids[1], &ids[6]).unwrap();
         let names = ["train", "validation", "test"];
-        let first_oids = ["1", "3", "5"];
-        let last_oids = ["2", "4", "6"];
         let splits = names
             .iter()
-            .zip(split_contents.iter())
-            .zip(first_oids.iter().zip(last_oids.iter()))
-            .map(|((name, contents), (first_oid, last_oid))| {
+            .enumerate()
+            .map(|(index, name)| {
+                let base = index * 2;
+                let first = DATASET.lines().next().unwrap();
+                let mut record: Value = serde_json::from_str(first).unwrap();
+                record["sample_id"] = serde_json::json!(format!("git-blob-sha1:{name}"));
+                let p = &mut record["provenance"];
+                p["base_oid"] = serde_json::json!(ids[base]);
+                p["tip_oid"] = serde_json::json!(ids[base + 2]);
+                p["window_commit_oids"] = serde_json::json!(&ids[base + 1..=base + 2]);
+                p["extraction"]["min_commits"] = serde_json::json!(2);
+                p["extraction"]["max_commits"] = serde_json::json!(2);
+                p["extraction"]["max_paths"] = serde_json::json!(100);
+                p["extraction"]["max_record_bytes"] = serde_json::json!(100_000);
+                p["extraction"]["rename_detection"] = serde_json::json!(false);
+                for i in 0..2 {
+                    record["target"]["groups"][i]["source_commit_oids"] =
+                        serde_json::json!([ids[base + 1 + i]]);
+                }
+                let contents = record.to_string();
                 let filename = format!("{name}.jsonl");
                 let contents = format!("{contents}\n");
                 std::fs::write(corpus_dir.join(&filename), &contents).unwrap();
@@ -411,8 +479,8 @@ impl CorpusFixture {
                     "name": name,
                     "file": filename,
                     "blob_id": format!("git-blob-sha1:{}", git_hash(&repo, contents.as_bytes())),
-                    "first_commit_oid": first_oid.repeat(40),
-                    "last_commit_oid": last_oid.repeat(40),
+                    "first_commit_oid": ids[base + 1],
+                    "last_commit_oid": ids[base + 2],
                     "commit_count": 2,
                     "candidate_windows": 1,
                     "sample_count": 1,
@@ -423,7 +491,7 @@ impl CorpusFixture {
         let manifest = serde_json::json!({
             "schema": "predictive.corpus-manifest/v1",
             "split_policy": "explicit-temporal-boundaries/v1",
-            "history_fingerprint": format!("git-blob-sha1:{}", "a".repeat(40)),
+            "history_fingerprint": fingerprint,
             "limits": {
                 "max_history_commits": 10,
                 "max_split_bytes": 1_000_000
@@ -431,10 +499,10 @@ impl CorpusFixture {
             "oid_algorithm": "sha1",
             "git_version": "test",
             "history": {
-                "start_oid": "1".repeat(40),
-                "end_oid": "6".repeat(40),
-                "train_end_oid": "2".repeat(40),
-                "validation_end_oid": "4".repeat(40),
+                "start_oid": ids[1],
+                "end_oid": ids[6],
+                "train_end_oid": ids[2],
+                "validation_end_oid": ids[4],
                 "commit_count": 6
             },
             "extraction": {
