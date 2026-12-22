@@ -1,0 +1,74 @@
+{
+  "schema": "predictive.corpus-manifest/v1",
+  "split_policy": "explicit-temporal-boundaries/v1",
+  "history_fingerprint": "git-blob-sha1:1633574affb76ed5b25ab7ebdd4941738e3cf645",
+  "limits": {
+    "max_history_commits": 10000,
+    "max_split_bytes": 268435456
+  },
+  "oid_algorithm": "sha1",
+  "git_version": "git version 2.56.1",
+  "history": {
+    "start_oid": "6baf64268f503f49d24e7df0c614c1cbfd0c8672",
+    "end_oid": "a04b6eeb0d666b97f9c5acc29a0975a57ecfbabb",
+    "train_end_oid": "8816f0410e6c33d62abc42b180bd3e652109adf5",
+    "validation_end_oid": "1f8dc0e744dafba615488b322ecccfe478981322",
+    "commit_count": 90
+  },
+  "extraction": {
+    "observation_schema": "change.observation/v1",
+    "target_schema": "commit.structure/v1",
+    "feature_profile": "structural-v1",
+    "low_value_profile": "git-autocommit-default-v2",
+    "extractor_version": "git-autocommit/0.3.2",
+    "rename_detection": false,
+    "content_bearing_features": false,
+    "min_commits": 2,
+    "max_commits": 8,
+    "max_paths": 1024,
+    "max_record_bytes": 1048576
+  },
+  "splits": [
+    {
+      "name": "train",
+      "file": "train.jsonl",
+      "blob_id": "git-blob-sha1:8d41f6793614b74fb7354db3a406c5afc5a094f1",
+      "first_commit_oid": "6baf64268f503f49d24e7df0c614c1cbfd0c8672",
+      "last_commit_oid": "8816f0410e6c33d62abc42b180bd3e652109adf5",
+      "commit_count": 54,
+      "candidate_windows": 350,
+      "sample_count": 296,
+      "exclusions": {
+        "merge_or_parentless_commit": 42,
+        "transient_or_net_zero_path": 12
+      }
+    },
+    {
+      "name": "validation",
+      "file": "validation.jsonl",
+      "blob_id": "git-blob-sha1:2e5c9808fde50a5c82892fd61f7eb30194c012cf",
+      "first_commit_oid": "458671150eb28f43c73b686fc9dd535697efef94",
+      "last_commit_oid": "1f8dc0e744dafba615488b322ecccfe478981322",
+      "commit_count": 18,
+      "candidate_windows": 98,
+      "sample_count": 84,
+      "exclusions": {
+        "empty_historical_commit": 14
+      }
+    },
+    {
+      "name": "test",
+      "file": "test.jsonl",
+      "blob_id": "git-blob-sha1:8a95ba7b85605cf9a0b133a46fd5eeb20d675a0c",
+      "first_commit_oid": "9e0b86a324045047eeb7e4623ed4379ff2488dd3",
+      "last_commit_oid": "a04b6eeb0d666b97f9c5acc29a0975a57ecfbabb",
+      "commit_count": 18,
+      "candidate_windows": 98,
+      "sample_count": 10,
+      "exclusions": {
+        "merge_or_parentless_commit": 88
+      }
+    }
+  ],
+  "total_samples": 390
+}
