@@ -6,6 +6,8 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
+#[path = "corpus_history.rs"]
+pub(crate) mod corpus_history;
 #[path = "git_object.rs"]
 mod git_object;
 
@@ -352,6 +354,7 @@ pub fn load_corpus(
     let manifest: CorpusManifestFile = serde_json::from_slice(&manifest_bytes)
         .context("invalid predictive corpus manifest JSON")?;
     validate_corpus_manifest(&manifest)?;
+    let history = verified_history(repo, &manifest)?;
 
     let manifest_object_id = git_object::hash_object(repo, &manifest_bytes)
         .context("unable to hash predictive corpus manifest")?;
@@ -424,6 +427,7 @@ pub fn load_corpus(
             );
         }
         for record in &records {
+            verify_membership(record, &manifest, split, &history)?;
             if !selected_sample_ids.insert(record.sample_id.clone()) {
                 bail!(
                     "sample_id {:?} appears in more than one selected corpus split",
@@ -462,6 +466,92 @@ pub fn load_corpus(
         },
         splits,
     })
+}
+
+fn verified_history(repo: &Path, manifest: &CorpusManifestFile) -> Result<Vec<String>> {
+    use corpus_history::{direct_parent, first_parent_range, git_text, history_fingerprint};
+
+    let h = &manifest.history;
+    if h.commit_count > 10_000 {
+        bail!("corpus exceeds evaluator history limit of 10000 commits");
+    }
+    let format = git_text(repo, &["rev-parse", "--show-object-format"], None)?;
+    if format != manifest.oid_algorithm
+        || history_fingerprint(repo, &format, &h.start_oid, &h.end_oid)?
+            != manifest.history_fingerprint
+    {
+        bail!("repository format or history fingerprint mismatch");
+    }
+    let base = direct_parent(repo, &h.start_oid)?;
+    let commits = first_parent_range(repo, &base, &h.end_oid, h.commit_count)?;
+    if commits.len() != h.commit_count {
+        bail!("corpus history length mismatch");
+    }
+    let mut offset = 0;
+    for split in &manifest.splits {
+        let end = offset + split.commit_count;
+        if commits[offset] != split.first_commit_oid || commits[end - 1] != split.last_commit_oid {
+            bail!("corpus split boundaries disagree with repository history");
+        }
+        offset = end;
+    }
+    let mut history = vec![base];
+    history.extend(commits);
+    Ok(history)
+}
+
+fn verify_membership(
+    record: &DatasetRecord,
+    manifest: &CorpusManifestFile,
+    split: &CorpusSplit,
+    history: &[String],
+) -> Result<()> {
+    let window = window_commit_oids(record, &split.name)?;
+    let size = window.len();
+    let policy = &manifest.extraction;
+    let provenance = &record.provenance;
+    let expected = serde_json::json!({
+        "min_commits": size,
+        "max_commits": size,
+        "max_paths": policy.max_paths,
+        "max_record_bytes": policy.max_record_bytes,
+        "feature_profile": policy.feature_profile,
+        "low_value_profile": policy.low_value_profile,
+        "rename_detection": policy.rename_detection,
+    });
+    if provenance["oid_algorithm"] != manifest.oid_algorithm
+        || provenance["extractor_version"] != policy.extractor_version
+        || provenance["extraction"] != expected
+        || !(policy.min_commits..=policy.max_commits).contains(&size)
+        || record.observation.paths.len() > policy.max_paths
+    {
+        bail!("record extraction policy or bounds disagree with manifest");
+    }
+    let offset = manifest
+        .splits
+        .iter()
+        .take_while(|entry| entry.name != split.name)
+        .map(|entry| entry.commit_count)
+        .sum::<usize>();
+    let commits = &history[offset + 1..=offset + split.commit_count];
+    let start = commits
+        .iter()
+        .position(|oid| oid == window[0])
+        .context("record window starts outside declared split")?;
+    let actual = commits[start..].iter().take(size).map(String::as_str);
+    if !actual.eq(window.iter().copied())
+        || provenance["base_oid"] != history[offset + start]
+        || provenance["tip_oid"] != window[size - 1]
+        || record
+            .target
+            .groups
+            .iter()
+            .flat_map(|group| &group.source_commit_oids)
+            .any(|oid| !window.contains(&oid.as_str()))
+    {
+        bail!("record history does not match declared split window");
+    }
+    Ok(())
 }
 
 fn validate_corpus_manifest(manifest: &CorpusManifestFile) -> Result<()> {
