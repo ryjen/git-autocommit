@@ -4,12 +4,12 @@ The repository exposes a default flake package, app, package check, formatter, a
 
 For durable host or dotfiles integration, a released Git tag is the package boundary. Do not make a long-lived deployment depend on the floating repository `main` ref. The consuming flake lockfile should record the exact release revision.
 
-The examples below use the published `v0.3.2` release; replace it with the immutable tag selected for your deployment.
+The examples below target `v0.3.3`. Confirm that the tag is published before running them.
 
 ## Install a released version from GitHub
 
 ```sh
-nix profile install github:ryjen/git-autocommit/v0.3.2
+nix profile install github:ryjen/git-autocommit/v0.3.3
 ```
 
 After installation, Git discovers the binary as a subcommand and the same package provides its manual page:
@@ -22,8 +22,8 @@ man git-autocommit
 To verify the published tag without changing a profile or activating a host, run:
 
 ```sh
-nix build --no-link github:ryjen/git-autocommit/v0.3.2
-nix run github:ryjen/git-autocommit/v0.3.2 -- --help
+nix build --no-link github:ryjen/git-autocommit/v0.3.3
+nix run github:ryjen/git-autocommit/v0.3.3 -- --help
 ```
 
 The automated [tagged Nix release smoke workflow](../.github/workflows/tagged-nix-release-smoke.yml) checks the remote tag's Nix package, binary, manual-page file, and read-only help path. This complements local source CI and does not authorize deploying or switching a host.
@@ -35,7 +35,7 @@ For a profile-managed installation, upgrade intentionally to a reviewed release 
 For an exact released version:
 
 ```sh
-nix run github:ryjen/git-autocommit/v0.3.2 -- --help
+nix run github:ryjen/git-autocommit/v0.3.3 -- --help
 ```
 
 Using the floating repository ref is suitable for explicit development/testing of current `main`, not durable machine configuration:
@@ -53,7 +53,7 @@ Add a released tag as an input and let the consumer own the package-set revision
 ```nix
 {
   inputs.git-autocommit = {
-    url = "github:ryjen/git-autocommit/v0.3.2";
+    url = "github:ryjen/git-autocommit/v0.3.3";
     inputs.nixpkgs.follows = "nixpkgs";
   };
 

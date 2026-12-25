@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-24
+
+### Fixed
+
+- Replace the yanked `chacha20` 0.10.1 lockfile entry with 0.10.2 and refresh locked dependencies without relaxing the supply-chain policy (#126, #125).
+- Verify first-parent history, split membership and extraction settings when evaluating a predictive corpus (#124, #127).
+
+### Changed
+
+- Extend the research examples with a loopback advisory evaluator, a nearest-neighbour baseline and deterministic corpus manifests (#123, #101, #103). The normal commit workflow is unchanged.
+
 ## [0.3.2] - 2026-10-30
 
 ### Fixed
@@ -104,7 +115,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Native archives for Linux x86_64 and arm64, cross-built Linux armv7, macOS Intel and Apple Silicon, and Windows x86_64.
 - Per-archive SHA-256 files, a consolidated `SHA256SUMS`, and GitHub build-provenance attestations.
 
-[Unreleased]: https://github.com/ryjen/git-autocommit/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/ryjen/git-autocommit/compare/v0.3.3...HEAD
+[0.3.3]: https://github.com/ryjen/git-autocommit/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/ryjen/git-autocommit/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/ryjen/git-autocommit/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/ryjen/git-autocommit/compare/v0.2.0...v0.3.0
